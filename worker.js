@@ -1,4 +1,4 @@
-// Telegram bot on Cloudflare Workers (webhook). Secrets: BOT_TOKEN, OWNER_ID, GROUP_ID, WEBHOOK_SECRET. KV binding: STATE.
+// Telegram bot on Cloudflare Workers (webhook). Secrets: BOT_TOKEN, OWNER_ID, GROUP_ID, GROUP_ID_KIDS, WEBHOOK_SECRET. KV binding: STATE.
 const CASH_NUMBER = "01028998975";
 const SUPPORT = "@Mahmoud555663";
 
@@ -43,6 +43,13 @@ const subjectLabel = (env, key) => (SUBJECTS[key] ? SUBJECTS[key].label : "مش 
 const pricesFor = (key) => (PRICES[key] ? PRICES[key] : PRICES.nesa);
 const CHOOSE_PLAN = "هتختار أنهي عرض؟";
 const PAY_TEXT = `رقم الكاش:  ${CASH_NUMBER}\n\nحوّل وابعت اسكرين التحويل`;
+const ASK_FROM = "تمام ✅\n\nدلوقتي اكتب الرقم اللي حوّلت منه (الرقم اللي بعت منه الفلوس)";
+const ASK_FROM_AGAIN = "الاسكرين وصل ✅\n\nاكتب الرقم اللي حوّلت منه (الرقم اللي بعت منه الفلوس)";
+const BAD_NUMBER = "ده مش رقم مظبوط 🙏\nاكتب الرقم لوحده بالظبط زي ما هو في التحويل (مثال: 01012345678)";
+const NEED_SHOT = "محتاج الأول اسكرين التحويل 📸";
+const UNDER_REVIEW = "طلبك وصل وهو تحت المراجعة، أول ما نتأكد هنبعتلك لينك الجروب 🙏";
+const RESTART = "اضغط /start وابدأ من الأول واختار العرض 🙏";
+
 const REVIEW_TEXT =
   "هيتم مراجعة العملية، وأول ما نتأكد هنبعتلك لينك الجروب\n" +
   "عادةً القبول بيتم ما بين 5 عصراً حتى 12 ليلاً بعد مراجعة التحويلات";
@@ -50,6 +57,15 @@ const REJECT_TEXT = `الاسكرين فيها مشكلة، اتأكد من ال
 const WARNING =
   "📌خلي بالك، اللينك محدود على حسب العرض اللي اخترته، " +
   "متشاركهوش مع حد عشان متستهلكش العدد / تم التحذير وإنت حر📌";
+
+const TTL = { expirationTtl: 86400 * 7 };
+
+// بيقبل الأرقام بالعربي أو الإنجليزي، وبيشيل المسافات والشرطات والأقواس
+const normNumber = (t) =>
+  (t || "")
+    .replace(/[٠-٩]/g, (d) => String("٠١٢٣٤٥٦٧٨٩".indexOf(d)))
+    .replace(/[\s\-().]/g, "");
+const isNumber = (s) => /^\+?\d{8,15}$/.test(s);
 
 async function tg(env, method, params) {
   const r = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/${method}`, {
@@ -63,9 +79,14 @@ async function tg(env, method, params) {
 const kb = (rows) => ({ inline_keyboard: rows });
 const btn = (text, data) => ({ text, callback_data: data });
 
+async function clearUser(env, uid) {
+  for (const k of ["plan", "subject", "step", "shot", "fromnum"]) {
+    await env.STATE.delete(`${k}:${uid}`);
+  }
+}
+
 async function handleStart(env, msg) {
-  await env.STATE.delete(`plan:${msg.from.id}`);
-  await env.STATE.delete(`subject:${msg.from.id}`);
+  await clearUser(env, msg.from.id);
   await tg(env, "sendMessage", {
     chat_id: msg.chat.id,
     text: CHOOSE_SUBJECT,
@@ -80,7 +101,7 @@ async function userFlow(env, q) {
   if (data.startsWith("subject:")) {
     const key = data.split(":")[1];
     if (!SUBJECTS[key]) return;
-    await env.STATE.put(`subject:${q.from.id}`, key, { expirationTtl: 86400 * 7 });
+    await env.STATE.put(`subject:${q.from.id}`, key, TTL);
     await tg(env, "sendMessage", {
       chat_id,
       text: WELCOME,
@@ -100,35 +121,92 @@ async function userFlow(env, q) {
   } else if (data.startsWith("plan:")) {
     const key = data.split(":")[1];
     if (!PLANS[key]) return;
-    await env.STATE.put(`plan:${q.from.id}`, key, { expirationTtl: 86400 * 7 });
+    await env.STATE.put(`plan:${q.from.id}`, key, TTL);
+    await env.STATE.put(`step:${q.from.id}`, "shot", TTL);
     await tg(env, "sendMessage", { chat_id, text: PAY_TEXT });
   }
 }
 
-async function receiveScreenshot(env, msg) {
-  const planKey = await env.STATE.get(`plan:${msg.from.id}`);
-  const subjectKey = await env.STATE.get(`subject:${msg.from.id}`);
+const shotOf = (m) => {
+  if (m.photo && m.photo.length) return { kind: "photo", file_id: m.photo[m.photo.length - 1].file_id };
+  if (m.document && (m.document.mime_type || "").startsWith("image/")) return { kind: "document", file_id: m.document.file_id };
+  return null;
+};
+
+// الخطوات: اسكرين التحويل ← الرقم اللي حوّل منه ← (بيتبعت للمالك هو اللي يقرر)
+async function paymentStep(env, msg) {
+  const uid = msg.from.id;
+  const chat_id = msg.chat.id;
+  const planKey = await env.STATE.get(`plan:${uid}`);
   if (!planKey || !PLANS[planKey]) {
-    await tg(env, "sendMessage", { chat_id: msg.chat.id, text: "اضغط /start وابدأ من الأول واختار العرض 🙏" });
+    await tg(env, "sendMessage", { chat_id, text: RESTART });
     return;
   }
-  const user = msg.from;
+  const step = (await env.STATE.get(`step:${uid}`)) || "shot";
+  const shot = shotOf(msg);
+
+  if (step === "review") {
+    await tg(env, "sendMessage", { chat_id, text: UNDER_REVIEW });
+    return;
+  }
+
+  if (step === "shot") {
+    if (!shot) {
+      await tg(env, "sendMessage", { chat_id, text: NEED_SHOT });
+      return;
+    }
+    await env.STATE.put(`shot:${uid}`, JSON.stringify(shot), TTL);
+    await env.STATE.put(`step:${uid}`, "fromnum", TTL);
+    await tg(env, "sendMessage", { chat_id, text: ASK_FROM });
+    return;
+  }
+
+  // مستني الرقم: لو بعت اسكرين تاني بنستبدله ونفضل مستنيين الرقم
+  if (shot) {
+    await env.STATE.put(`shot:${uid}`, JSON.stringify(shot), TTL);
+    await tg(env, "sendMessage", { chat_id, text: ASK_FROM_AGAIN });
+    return;
+  }
+
+  const num = normNumber(msg.text);
+  if (!isNumber(num)) {
+    await tg(env, "sendMessage", { chat_id, text: BAD_NUMBER });
+    return;
+  }
+
+  await env.STATE.put(`fromnum:${uid}`, num, TTL);
+  await env.STATE.put(`step:${uid}`, "review", TTL);
+  await sendToOwner(env, msg, uid, planKey, num);
+  await tg(env, "sendMessage", { chat_id, text: REVIEW_TEXT });
+}
+
+async function sendToOwner(env, msg, uid, planKey, fromNum) {
   const plan = PLANS[planKey];
+  const user = msg.from;
+  const subjectKey = await env.STATE.get(`subject:${uid}`);
+  const shotRaw = await env.STATE.get(`shot:${uid}`);
+  const shot = shotRaw ? JSON.parse(shotRaw) : null;
   const fullName = [user.first_name, user.last_name].filter(Boolean).join(" ");
-  const caption =
+
+  let caption =
     "طلب دفع جديد 💰\n" +
     `الاسم: ${fullName}\n` +
     `اليوزر: @${user.username ? user.username : "لا يوجد"}\n` +
     `الأيدي: ${user.id}\n` +
     `العرض: ${plan.label}\n` +
-    `المادة: ${subjectLabel(env, subjectKey)}`;
-  const reply_markup = kb([[btn("✅ قبول", `acc:${user.id}:${planKey}`), btn("❌ رفض", `rej:${user.id}:${planKey}`)]]);
-  if (msg.photo) {
-    await tg(env, "sendPhoto", { chat_id: Number(env.OWNER_ID), photo: msg.photo[msg.photo.length - 1].file_id, caption, reply_markup });
+    `المادة: ${subjectLabel(env, subjectKey)}\n` +
+    `الرقم اللي حوّل منه: ${fromNum}`;
+  if (!shot) caption += "\n⚠️ الاسكرين مش موجود";
+
+  const reply_markup = kb([[btn("✅ قبول", `acc:${uid}:${planKey}`), btn("❌ رفض", `rej:${uid}:${planKey}`)]]);
+  const payload = { chat_id: Number(env.OWNER_ID), caption, reply_markup };
+  if (shot && shot.kind === "document") {
+    await tg(env, "sendDocument", { ...payload, document: shot.file_id });
+  } else if (shot) {
+    await tg(env, "sendPhoto", { ...payload, photo: shot.file_id });
   } else {
-    await tg(env, "sendDocument", { chat_id: Number(env.OWNER_ID), document: msg.document.file_id, caption, reply_markup });
+    await tg(env, "sendMessage", { chat_id: Number(env.OWNER_ID), text: caption, reply_markup });
   }
-  await tg(env, "sendMessage", { chat_id: msg.chat.id, text: REVIEW_TEXT });
 }
 
 async function ownerDecision(env, q) {
@@ -139,7 +217,7 @@ async function ownerDecision(env, q) {
   const [action, uidStr, planKey] = q.data.split(":");
   const uid = Number(uidStr);
   const plan = PLANS[planKey];
-  const oldCaption = q.message.caption || "";
+  const oldCaption = q.message.caption || q.message.text || "";
   const edit = (suffix) =>
     tg(env, "editMessageCaption", {
       chat_id: q.message.chat.id,
@@ -149,6 +227,9 @@ async function ownerDecision(env, q) {
 
   if (action === "rej") {
     await tg(env, "sendMessage", { chat_id: uid, text: REJECT_TEXT + "\n\n" + MORE_OFFERS });
+    await env.STATE.delete(`shot:${uid}`);
+    await env.STATE.delete(`fromnum:${uid}`);
+    await env.STATE.put(`step:${uid}`, "shot", TTL);
     await tg(env, "answerCallbackQuery", { callback_query_id: q.id, text: "تم الرفض" });
     await edit("\n\n❌ تم الرفض");
     return;
@@ -185,11 +266,10 @@ async function ownerDecision(env, q) {
   text += `\n\n${MORE_OFFERS}`;
   const sent = await tg(env, "sendMessage", { chat_id: uid, text });
   if (!sent.ok) {
-    await tg(env, "answerCallbackQuery", { callback_query_id: q.id, text: "مقدرتش أبعتله (يمكن عامل بلوك للبوت)", show_alert: true });
+    await tg(env, "answerCallbackQuery", { callback_qath: q.id, text: "مقدرتش أبعتله (يمكن عامل بلوك للبوت)", show_alert: true });
     return;
   }
-  await env.STATE.delete(`plan:${uid}`);
-  await env.STATE.delete(`subject:${uid}`);
+  await clearUser(env, uid);
   await tg(env, "answerCallbackQuery", { callback_query_id: q.id, text: "تم القبول" });
   await edit("\n\n✅ تم القبول وإرسال اللينك");
 }
@@ -203,8 +283,9 @@ async function handleUpdate(env, u) {
   const m = u.message;
   if (!m) return;
   if (m.text && /^\/start(@\w+)?(\s|$)/.test(m.text)) return handleStart(env, m);
-  const isImgDoc = m.document && (m.document.mime_type || "").startsWith("image/");
-  if (m.photo || isImgDoc) return receiveScreenshot(env, m);
+  if (m.photo || (m.document && (m.document.mime_type || "").startsWith("image/")) || m.text) {
+    return paymentStep(env, m);
+  }
 }
 
 export default {
