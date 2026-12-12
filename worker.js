@@ -278,12 +278,13 @@ async function ownerDecision(env, q) {
 
 async function handleUpdate(env, u) {
   if (u.callback_query) {
+    if (u.callback_query.message?.chat?.type !== "private") return;
     const d = u.callback_query.data || "";
     if (/^(acc|rej):/.test(d)) return ownerDecision(env, u.callback_query);
     return userFlow(env, u.callback_query);
   }
   const m = u.message;
-  if (!m) return;
+  if (m?.chat?.type !== "private") return;
   if (m.text && /^\/start(@\w+)?(\s|$)/.test(m.text)) return handleStart(env, m);
   if (m.photo || (m.document && (m.document.mime_type || "").startsWith("image/")) || m.text) {
     return paymentStep(env, m);
