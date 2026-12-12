@@ -1,4 +1,4 @@
-// Telegram bot on Cloudflare Workers (webhook). Secrets: BOT_TOKEN, OWNER_ID, GROUP_ID, GROUP_ID_KIDS, WEBHOOK_SECRET. KV binding: STATE.
+// Telegram bot on Cloudflare Workers (webhook). Secrets: BOT_TOKEN, OWNER_ID, GROUP_ID, GROUP_ID_KIDS, GROUP_ID_EDU, WEBHOOK_SECRET. KV binding: STATE.
 const CASH_NUMBER = "01028998975";
 const SUPPORT = "@Mahmoud555663";
 
@@ -29,6 +29,7 @@ const CONTENT =
 const SUBJECTS = {
   nesa: { label: "النسا", groups: ["GROUP_ID"] },
   kids: { label: "الأطفال", groups: ["GROUP_ID_KIDS"] },
+  edu: { label: "تثقيف + ريسيرش", groups: ["GROUP_ID_EDU"] },
   both: { label: "النسا + الأطفال (وفر 15%)", groups: ["GROUP_ID", "GROUP_ID_KIDS"] },
 };
 const CHOOSE_SUBJECT = "هتختار أنهي مادة؟";
@@ -36,6 +37,7 @@ const MORE_OFFERS = "ولو حبيت تشترك في أي عرض من العرو
 const PRICES = {
   nesa: "فردي 65ج\nإنت وصاحبك مع بعض 100ج",
   kids: "فردي 65ج\nإنت وصاحبك مع بعض 100ج",
+  edu: "فردي 80ج\nإنت وصاحبك مع بعض 120ج",
   both: "فردي 110ج\nإنت وصاحبك مع بعض 200ج",
 };
 const groupsOf = (env, key) => SUBJECTS[key].groups.map((k) => Number(env[k]));
